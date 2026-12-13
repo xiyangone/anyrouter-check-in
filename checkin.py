@@ -675,6 +675,13 @@ async def login_anyrouter(client: httpx2.AsyncClient, account: AccountConfig, ac
 		json_body={'username': account['username'], 'password': account['password']},
 	)
 	payload = parse_anyrouter_json(response, '/api/user/login')
+	if response.status_code == 409:
+		if payload.get('code') == 'AUTH_SESSION_LIMIT':
+			raise RuntimeError(
+				'AnyRouter 活跃登录会话已达上限 (HTTP 409, AUTH_SESSION_LIMIT)，'
+				'请在已登录设备的「安全与访问 → 登录会话」中撤销不再使用的会话'
+			)
+		raise RuntimeError('AnyRouter 登录状态冲突 (HTTP 409)，请检查账号登录状态')
 	if response.status_code != 200 or payload.get('success') is not True:
 		raise RuntimeError(f'AnyRouter 登录失败 (HTTP {response.status_code})，请检查用户名、密码及安全验证设置')
 	data = payload.get('data')
@@ -685,7 +692,37 @@ async def login_anyrouter(client: httpx2.AsyncClient, account: AccountConfig, ac
 	token = data.get('access_token')
 	if not isinstance(token, str) or not token.strip():
 		raise RuntimeError('AnyRouter 登录响应缺少 access_token')
-	return build_headers(token)
+	headers = build_headers(token)
+	session = data.get('session')
+	sid = session.get('sid') if isinstance(session, dict) else None
+	if isinstance(sid, str) and sid.strip():
+		headers['X-Auth-Session'] = sid.strip()
+	return headers
+
+
+async def logout_anyrouter(client: httpx2.AsyncClient, headers: dict[str, str], account_name: str) -> None:
+	"""只退出本轮登录的会话；清理异常不覆盖签到结果或原始异常。"""
+	endpoint = '/api/user/auth/logout'
+	try:
+		response = await request_anyrouter(client, 'POST', endpoint, headers, account_name)
+		payload = parse_anyrouter_json(response, endpoint)
+		if response.status_code != 200 or payload.get('success') is not True:
+			print(f'[警告] {account_name}: AnyRouter 注销失败 (HTTP {response.status_code})')
+			return
+		# 无有效凭证时接口也可能返回 success=true，需核对服务端实际撤销的会话。
+		data = payload.get('data')
+		revoked_sid = data.get('revoked_sid') if isinstance(data, dict) else None
+		expected_sid = headers.get('X-Auth-Session')
+		if (
+			not isinstance(revoked_sid, str)
+			or not revoked_sid.strip()
+			or (expected_sid and revoked_sid != expected_sid)
+		):
+			print(f'[警告] {account_name}: AnyRouter 未能确认本次登录会话已注销')
+			return
+		print(f'[会话] {account_name}: AnyRouter 已注销本次登录会话')
+	except Exception as error:
+		print(f'[警告] {account_name}: AnyRouter 注销异常 ({type(error).__name__})')
 
 
 async def validate_waf_cookies(cookies: dict[str, str]) -> bool:
@@ -979,23 +1016,25 @@ async def check_in_account(
 		proxy=get_checkin_proxy(),
 	) as client:
 		try:
-			headers = await login_anyrouter(client, account_info, account_name)
+			login_headers = await login_anyrouter(client, account_info, account_name)
 		except (httpx2.HTTPError, RuntimeError) as error:
 			message = str(error) if isinstance(error, RuntimeError) else type(error).__name__
 			return make_anyrouter_failure(account_info, account_index, message)
-		# 获取签到前的余额
-		balance_before, info_before = await get_user_info(client, headers, account_name)
-		if info_before:
-			print(f'[信息] {account_name}: 签到前 - {info_before}')
+		try:
+			headers = login_headers.copy()
+			headers.pop('X-Auth-Session', None)
+			balance_before, info_before = await get_user_info(client, headers, account_name)
+			if info_before:
+				print(f'[信息] {account_name}: 签到前 - {info_before}')
 
-		# 执行签到请求
-		print(f'[网络] {account_name}: 执行签到请求')
-		api_success, api_error = await do_checkin_request(client, headers, account_name)
+			print(f'[网络] {account_name}: 执行签到请求')
+			api_success, api_error = await do_checkin_request(client, headers, account_name)
 
-		# 获取签到后的余额
-		balance_after, info_after = await get_user_info(client, headers, account_name)
-		if info_after:
-			print(f'[信息] {account_name}: 签到后 - {info_after}')
+			balance_after, info_after = await get_user_info(client, headers, account_name)
+			if info_after:
+				print(f'[信息] {account_name}: 签到后 - {info_after}')
+		finally:
+			await logout_anyrouter(client, login_headers, account_name)
 
 	# 计算实际签到奖励，判断签到是否真正成功
 	user_info = info_after or info_before

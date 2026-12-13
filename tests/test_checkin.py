@@ -80,9 +80,15 @@ def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch
 			if target.endswith('/login'):
 				assert json.loads(request_body) == account
 				assert 'authorization' not in headers
-				data = {'access_token': 'account-token'}
+				data = {'access_token': 'account-token', 'session': {'sid': 'test-sid'}}
 			elif len(requests) > 1:
 				assert headers['authorization'] == 'Bearer account-token'
+				if target.endswith('/auth/logout'):
+					assert headers['x-auth-session'] == 'test-sid'
+					assert headers['origin'] == checkin.ANYROUTER_BASE_URL
+					data = {'revoked_sid': 'test-sid'}
+				else:
+					assert 'x-auth-session' not in headers
 			body = json.dumps({'success': proxy_status == 200, 'data': data}).encode('utf-8')
 			writer.write(
 				f'HTTP/1.1 {proxy_status} Proxy response\r\nContent-Type: application/json\r\n'
@@ -111,9 +117,10 @@ def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch
 	assert requests
 	assert all(target.startswith('http://router.invalid/api/user/') for _, target, _ in requests)
 	if proxy_status == 200:
-		assert len(requests) == 5
+		assert len(requests) == 6
 		assert requests[1][:2] == ('POST', 'http://router.invalid/api/user/login')
 		assert requests[3][:2] == ('POST', 'http://router.invalid/api/user/checkin')
+		assert requests[5][:2] == ('POST', 'http://router.invalid/api/user/auth/logout')
 		assert all('session=' not in cookie for _, _, cookie in requests)
 	else:
 		assert len(requests) == 1
@@ -184,6 +191,9 @@ def test_check_in_account_isolates_tokens_and_waf_cookies():
 		seen_requests.append((f'{account_name}-checkin', headers['Authorization'], client.cookies['acw_tc']))
 		return True, None
 
+	async def fake_logout(client, headers, account_name):
+		seen_requests.append((f'{account_name}-logout', headers['Authorization'], client.cookies['acw_tc']))
+
 	async def run_accounts():
 		return await asyncio.gather(
 			checkin.check_in_account(
@@ -203,6 +213,7 @@ def test_check_in_account_isolates_tokens_and_waf_cookies():
 		patch('checkin.login_anyrouter', fake_login),
 		patch('checkin.get_user_info', fake_get_user_info),
 		patch('checkin.do_checkin_request', fake_do_checkin_request),
+		patch('checkin.logout_anyrouter', fake_logout),
 	):
 		results = run_async(run_accounts())
 
@@ -216,6 +227,8 @@ def test_check_in_account_isolates_tokens_and_waf_cookies():
 	assert ('账号 2', 'Bearer token-user-2', 'fresh-waf') in seen_requests
 	assert ('账号 1-checkin', 'Bearer token-user-1', 'fresh-waf') in seen_requests
 	assert ('账号 2-checkin', 'Bearer token-user-2', 'fresh-waf') in seen_requests
+	assert ('账号 1-logout', 'Bearer token-user-1', 'fresh-waf') in seen_requests
+	assert ('账号 2-logout', 'Bearer token-user-2', 'fresh-waf') in seen_requests
 
 
 def test_load_account_configs_allow_either_provider(monkeypatch):
@@ -268,6 +281,8 @@ def test_build_headers_uses_supported_content_encodings():
 	'status_code, payload, expected_error',
 	[
 		(401, {'success': False, 'message': 'secret-password'}, '登录失败'),
+		(409, {'success': False, 'code': 'AUTH_SESSION_LIMIT', 'message': 'secret-password'}, 'AUTH_SESSION_LIMIT'),
+		(409, {'success': False, 'code': 'private-token'}, '登录状态冲突'),
 		(200, {'success': False, 'data': {'access_token': 'private-token'}}, '登录失败'),
 		(200, {'success': 'true', 'data': {'access_token': 'private-token'}}, '登录失败'),
 		(200, {'success': True, 'data': None}, '缺少认证数据'),
@@ -298,13 +313,16 @@ def test_anyrouter_login_failure_stops_checkin_without_leaking_credentials(
 	)
 	assert checkin.get_result_status(result) == 'failed'
 	assert expected_error in result['error']
+	if status_code == 409:
+		assert '密码' not in result['error']
+		assert ('登录会话已达上限' in result['error']) == (payload.get('code') == 'AUTH_SESSION_LIMIT')
 	assert [request.url.path for request in requests] == ['/api/user/login']
 	assert 'secret-password' not in str(result) + capsys.readouterr().out
 	assert 'private-token' not in str(result)
 
 
 @pytest.mark.parametrize('message', ['Already checked in today', '已经签到过了', '今日已签到'])
-def test_new_checkin_duplicate_response_is_skipped(monkeypatch, message):
+def test_new_checkin_duplicate_response_is_skipped(monkeypatch, capsys, message):
 	client_class = httpx2.AsyncClient
 
 	def handle(request):
@@ -313,6 +331,8 @@ def test_new_checkin_duplicate_response_is_skipped(monkeypatch, message):
 		assert request.headers['authorization'] == 'Bearer token'
 		if request.url.path == '/api/user/self':
 			return httpx2.Response(200, json={'success': True, 'data': {'quota': 500000, 'used_quota': 0}})
+		if request.url.path == '/api/user/auth/logout':
+			return httpx2.Response(200, json={'success': True, 'data': {'revoked_sid': 'test-sid'}})
 		assert request.url.path == '/api/user/checkin'
 		return httpx2.Response(200, json={'success': False, 'message': message})
 
@@ -327,7 +347,87 @@ def test_new_checkin_duplicate_response_is_skipped(monkeypatch, message):
 		)
 	)
 	assert checkin.get_result_status(result) == 'skipped'
+	assert capsys.readouterr().out.count('已注销本次登录会话') == 1
 	assert checkin.get_run_exit_code(0, 0) == 0
+
+
+@pytest.mark.parametrize(
+	'status, payload, expected_log',
+	[
+		(200, {'success': True, 'data': {'revoked_sid': 'private-sid'}}, '已注销本次登录会话'),
+		(200, {'success': True, 'data': {'revoked_sid': 'other-sid'}}, '未能确认'),
+		(200, {'success': True}, '未能确认'),
+		(200, {'success': False, 'message': 'private-token'}, '注销失败'),
+		(409, {'success': False, 'code': 'AUTH_SESSION_MISMATCH'}, '注销失败'),
+	],
+)
+def test_anyrouter_logout_checks_current_session_without_changing_result(
+	monkeypatch, capsys, status, payload, expected_log
+):
+	client_class = httpx2.AsyncClient
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		if request.url.path == '/api/user/login':
+			return httpx2.Response(
+				200,
+				json={'success': True, 'data': {'access_token': 'private-token', 'session': {'sid': 'private-sid'}}},
+				headers={'Set-Cookie': 'new_api_refresh=private-cookie; Path=/api/user/auth; Secure; HttpOnly'},
+			)
+		if request.url.path == '/api/user/self':
+			return httpx2.Response(200, json={'success': True, 'data': {'quota': len(requests) * 500000}})
+		if request.url.path == '/api/user/checkin':
+			return httpx2.Response(200, json={'success': True})
+		return httpx2.Response(status, json=payload)
+
+	monkeypatch.setattr(
+		checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=httpx2.MockTransport(handle), **kwargs)
+	)
+	result = run_async(
+		checkin.check_in_account(
+			{'username': 'account', 'password': 'password'}, 0, {name: 'waf' for name in checkin.WAF_COOKIE_NAMES}
+		)
+	)
+	assert result['success'] is True
+	assert [r.url.path for r in requests] == [
+		'/api/user/login',
+		'/api/user/self',
+		'/api/user/checkin',
+		'/api/user/self',
+		'/api/user/auth/logout',
+	]
+	assert all('X-Auth-Session' not in r.headers for r in requests[:-1])
+	logout = requests[-1]
+	assert logout.method == 'POST'
+	assert logout.headers['X-Auth-Session'] == 'private-sid'
+	assert logout.headers['Authorization'] == 'Bearer private-token'
+	assert 'new_api_refresh=private-cookie' in logout.headers['Cookie']
+	output = capsys.readouterr().out
+	assert expected_log in output
+	assert not any(
+		secret in output + str(result) for secret in ('private-token', 'private-cookie', 'private-sid', 'other-sid')
+	)
+
+
+def test_anyrouter_logout_error_preserves_original_exception(monkeypatch, capsys):
+	headers = checkin.build_headers('private-token')
+	request = AsyncMock(side_effect=httpx2.ReadTimeout('private-token'))
+	monkeypatch.setattr(checkin, 'login_anyrouter', AsyncMock(return_value=headers))
+	monkeypatch.setattr(checkin, 'get_user_info', AsyncMock(return_value=(None, None)))
+	monkeypatch.setattr(checkin, 'do_checkin_request', AsyncMock(side_effect=RuntimeError('checkin error')))
+	monkeypatch.setattr(checkin, 'request_anyrouter', request)
+	with pytest.raises(RuntimeError, match='checkin error'):
+		run_async(
+			checkin.check_in_account(
+				{'username': 'account', 'password': 'password'}, 0, {name: 'waf' for name in checkin.WAF_COOKIE_NAMES}
+			)
+		)
+	request.assert_awaited_once()
+	assert request.await_args.args[1:4] == ('POST', '/api/user/auth/logout', headers)
+	output = capsys.readouterr().out
+	assert '注销异常 (ReadTimeout)' in output
+	assert 'private-token' not in output
 
 
 def test_anyrouter_batch_survives_an_account_exception(monkeypatch):
@@ -528,7 +628,10 @@ def test_check_in_account_retries_balance_read_without_repeating_sign_in(monkeyp
 		if request.url.path == '/api/user/login':
 			return httpx2.Response(200, json={'success': True, 'data': {'access_token': 'account-token'}})
 		assert request.headers['Authorization'] == 'Bearer account-token'
+		if request.url.path == '/api/user/auth/logout':
+			return httpx2.Response(200, json={'success': True, 'data': {'revoked_sid': 'test-sid'}})
 		if request.method == 'POST':
+			assert request.url.path == '/api/user/checkin'
 			return httpx2.Response(200, json={'success': True})
 		get_count += 1
 		if get_count == 2:
@@ -555,7 +658,7 @@ def test_check_in_account_retries_balance_read_without_repeating_sign_in(monkeyp
 	assert result['success'] is True
 	assert result['balance_before'] == {'quota': 10, 'used_quota': 0}
 	assert result['balance_after'] == {'quota': 35, 'used_quota': 0}
-	assert methods == ['POST', 'GET', 'POST', 'GET', 'GET']
+	assert methods == ['POST', 'GET', 'POST', 'GET', 'GET', 'POST']
 
 
 @pytest.mark.parametrize(
